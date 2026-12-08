@@ -21,6 +21,9 @@ canvas { image-rendering: pixelated; }
 #phone button[data-choice="sweep"] { --fill: #74EDE9; }
 #phone button[data-choice="keep"] { --fill: #F9BD9F; }
 #phone button[data-choice="wait"] { --fill: #A3C8ED; }
+#phone button[data-action="restart"] { --fill: #74EDE9; }
+#phone button[data-action="exit"] { --fill: #F9BD9F; }
+#phone button[hidden] { display: none; }
 #phone button:disabled { --fill: #465462; cursor: default; }
 #phone button[aria-pressed="true"] { box-shadow: 0 0 0 4px #FFFFFF; }
 #phone button:focus-visible { outline: 4px solid #5199E2; outline-offset: 6px; }
@@ -35,6 +38,8 @@ canvas { image-rendering: pixelated; }
   <button type="button" data-choice="sweep" aria-label="Varrer o arquivo" aria-pressed="false" disabled><canvas width="160" height="24" aria-hidden="true"></canvas></button>
   <button type="button" data-choice="keep" aria-label="Guardar o arquivo" aria-pressed="false" disabled><canvas width="160" height="24" aria-hidden="true"></canvas></button>
   <button type="button" data-choice="wait" aria-label="Esperar o agente terminar" aria-pressed="false" disabled><canvas width="160" height="24" aria-hidden="true"></canvas></button>
+  <button type="button" data-action="restart" aria-label="Reiniciar o jogo" hidden><canvas width="160" height="24" aria-hidden="true"></canvas></button>
+  <button type="button" data-action="exit" aria-label="Sair do jogo" hidden><canvas width="160" height="24" aria-hidden="true"></canvas></button>
 </main>
 <script id="logic">
 'use strict';
@@ -46,6 +51,8 @@ const Logic = (() => {
   const HISTORY_MAX = 600;
   const MAX_VOTES = 500;
   const MAX_ID_LENGTH = 16;
+  const ROUND_MIN_MS = 4000;  // every file stays on screen for a random time from 4 s to 8 s
+  const ROUND_MAX_MS = 8000;
   const ID_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ23456789';
   const CHOICES = ['sweep', 'keep', 'wait'];
   // Right answer per item kind.
@@ -71,14 +78,19 @@ const Logic = (() => {
   const NO_LINK = 'SEM CONEXAO - RECARREGUE';
   // Every text the arcade draws with the bitmap font; a test checks each character against FONT.
   const UI_STRINGS = ['VARRER', 'GUARDAR', 'ESPERAR', 'NIVEL', 'PRECISAO', 'ONLINE', 'VIDA',
-    'ARQUIVOS', 'AGUARDANDO JOGADORES', 'MODO SOLO', 'VOTO ENVIADO', 'AGUARDANDO ARQUIVO', NO_LINK];
+    'ARQUIVOS', 'AGUARDANDO JOGADORES', 'MODO SOLO', 'VOTO ENVIADO', 'AGUARDANDO ARQUIVO', NO_LINK,
+    'GAME OVER', 'RESTART', 'EXIT', 'OBRIGADO', 'FECHE ESTA ABA'];
   const AGENT = ITEMS.find((i) => i.kind === 'agent');
   const POOL = ITEMS.filter((i) => i.kind !== 'agent');
 
   const newState = () => ({
     hp: MAX_HP, level: 1, streak: 0, correct: 0, total: 0, swept: 0,
-    n: 0, item: null, votes: {}, history: [],
+    n: 0, item: null, votes: {}, history: [], over: false,
   });
+
+  // A fresh game. n never goes back, so a vote for an old item never matches the next one; it moves up by 1
+  // when the next item would be the boss, so the boss never opens a game.
+  const restart = (s) => ({ ...newState(), n: (s.n + 1) % AGENT_EVERY === 0 ? s.n + 1 : s.n });
 
   // rng() returns a value in [0, 1).
   const nextItem = (s, rng) => {
@@ -124,9 +136,9 @@ const Logic = (() => {
         },
       };
     }
-    // At 0 hp the round restarts with full hp; the level never drops.
-    const hp = s.hp - 1 <= 0 ? MAX_HP : s.hp - 1;
-    return { outcome: 'wrong', state: { ...s, history, hp, total: s.total + 1, streak: 0 } };
+    // The last life ends the game: the level, the swept count and the history stay until the restart.
+    const hp = Math.max(0, s.hp - 1);
+    return { outcome: 'wrong', state: { ...s, history, hp, over: hp === 0, total: s.total + 1, streak: 0 } };
   };
 
   const accuracy = (s, now, windowMs = 300000) => {
@@ -137,15 +149,18 @@ const Logic = (() => {
   const randomId = (rng) =>
     Array.from({ length: 6 }, () => ID_ALPHABET[Math.floor(rng() * ID_ALPHABET.length)]).join('');
 
+  // Whole ms from ROUND_MIN_MS to ROUND_MAX_MS, both included; rng() returns a value in [0, 1).
+  const roundMs = (rng) => ROUND_MIN_MS + Math.floor(rng() * (ROUND_MAX_MS - ROUND_MIN_MS + 1));
+
   return {
-    MAX_HP, LEVEL_EVERY, MAX_ID_LENGTH, CHOICES, ANSWER, PALETTE, ITEMS, UI_STRINGS, NO_LINK,
-    newState, nextItem, castVote, resolve, accuracy, randomId,
+    MAX_HP, LEVEL_EVERY, MAX_ID_LENGTH, ROUND_MIN_MS, ROUND_MAX_MS, CHOICES, ANSWER, PALETTE, ITEMS, UI_STRINGS, NO_LINK,
+    newState, restart, nextItem, castVote, resolve, accuracy, randomId, roundMs,
   };
 })();
 </script>
 <script id="view">
 'use strict';
-// Drawing only: one frame comes from one `view` object. No state, no clock, no DOM.
+// Drawing only: one frame comes from one `view` object. No state, no DOM; the clock comes in as `nowMs`.
 // The host board is a narrow column, so every glyph is big and every colour is high contrast.
 const BOARD_W = 160;
 const BOARD_H = 288;
@@ -208,6 +223,9 @@ const RESULT_LOOK = new Map([
   ['skip', [COLOR.grey, COLOR.grey, COLOR.white]],
 ]);
 
+// Item box edge per phase while the file is not judged; any other phase is grey.
+const EDGE = new Map([['vote', COLOR.cyan], ['over', COLOR.salmon]]);
+
 // Widest item-box line: 12 chars at scale 2 are 142 px, inside the 148 px inner fill (13 would be 154 px).
 const ITEM_COLS = 12;
 
@@ -229,6 +247,8 @@ function cleanView(raw) {
     online: whole(v.online),
     solo: v.solo === true,
     acc: Number.isFinite(v.acc) ? v.acc : null,
+    roundStart: Number.isFinite(v.roundStart) ? v.roundStart : null,
+    roundMs: Number.isFinite(v.roundMs) ? v.roundMs : null,
     spark: Array.isArray(v.spark) ? v.spark.slice(-40).map((x) => (Number.isFinite(x) ? x : 0)) : [],
   };
 }
@@ -243,6 +263,18 @@ function drawText(ctx, text, x, y, scale, hex) {
       }
     });
   });
+}
+
+// The time bar of one item, the same on the board and on the phone: 140 x 3 px at x 10, y 55, inside the item box
+// under the text. It empties from right to left, cyan until the last quarter of the round, then salmon.
+// It shows only while a round runs (vote or voted) and only with a valid roundStart and roundMs.
+function drawTimeBar(rect, view, nowMs) {
+  const { roundStart, roundMs } = view;
+  if ((view.phase !== 'vote' && view.phase !== 'voted') || roundStart === null || !(roundMs > 0)) return;
+  const left = Math.min(1, Math.max(0, 1 - (nowMs - roundStart) / roundMs));
+  const width = Math.round(left * 140);
+  rect(10, 55, 140, 3, COLOR.panel);
+  if (width > 0) rect(10, 55, width, 3, left > 0.25 ? COLOR.cyan : COLOR.salmon);
 }
 
 // Greedy wrap to `max` characters: cut at a space (dropped) or after '-' or '.', else hard cut.
@@ -262,9 +294,11 @@ function wrap(text, max) {
 }
 
 // view = { item: string|null, hp, level, acc: 0..1|null, swept, online, spark: number[],
-//          phase: 'wait'|'vote'|'result', outcome?: 'right'|'wrong'|'skip', solo?: boolean }
-// A missing or malformed view draws the waiting board.
-function drawBoard(ctx, raw) {
+//          phase: 'wait'|'vote'|'result'|'over', outcome?: 'right'|'wrong'|'skip', solo?: boolean,
+//          roundStart?: ms, roundMs?: ms }
+// A missing or malformed view draws the waiting board. nowMs times the time bar. 'over' is the game over: GAME OVER
+// in the item box, no time bar, and hp 0 leaves the life bar empty.
+function drawBoard(ctx, raw, nowMs = Date.now()) {
   const view = cleanView(raw);
   ctx.imageSmoothingEnabled = false;
   const rect = (x, y, w, h, hex) => { ctx.fillStyle = `#${hex}`; ctx.fillRect(x, y, w, h); };
@@ -272,12 +306,13 @@ function drawBoard(ctx, raw) {
 
   // Item box, y 4-64. In the result phase its colours show the outcome.
   const [edge, fill, ink] = (view.phase === 'result' && RESULT_LOOK.get(view.outcome))
-    || [view.phase === 'vote' ? COLOR.cyan : COLOR.grey, COLOR.panel, COLOR.white];
+    || [EDGE.get(view.phase) ?? COLOR.grey, COLOR.panel, COLOR.white];
   rect(4, 4, 152, 60, edge);
   rect(6, 6, 148, 56, fill);
-  const lines = wrap(view.item || 'AGUARDANDO JOGADORES', ITEM_COLS);
+  const lines = wrap(view.phase === 'over' ? 'GAME OVER' : view.item || 'AGUARDANDO JOGADORES', ITEM_COLS);
   const top = 4 + (60 - (16 * lines.length - 2)) / 2;
   lines.forEach((line, i) => drawText(ctx, line, (BOARD_W - textWidth(line, 2)) / 2, top + i * 16, 2, ink));
+  drawTimeBar(rect, view, nowMs);
 
   // Life bar, y 70-84: 5 segments, sized for Logic.MAX_HP = 5.
   drawText(ctx, 'VIDA', 4, 70, 2, COLOR.cyan);
@@ -312,11 +347,12 @@ function drawBoard(ctx, raw) {
 }
 
 // Phone screen on a 160x100 canvas: the item, the vote status and the group level and life.
-// view = { phase: 'wait'|'vote'|'voted', item: string|null, hp, level, solo?: boolean }; level 0 means no result yet.
+// view = { phase: 'wait'|'vote'|'voted'|'over'|'bye', item: string|null, hp, level, solo?: boolean, roundStart?: ms, roundMs?: ms };
+// level 0 means no result yet. nowMs times the time bar. 'over' shows GAME OVER and 'bye' is the last screen after EXIT.
 const PHONE_W = 160;
 const PHONE_H = 100;
 
-function drawPhone(ctx, raw) {
+function drawPhone(ctx, raw, nowMs = Date.now()) {
   const view = cleanView(raw);
   ctx.imageSmoothingEnabled = false;
   const rect = (x, y, w, h, hex) => { ctx.fillStyle = `#${hex}`; ctx.fillRect(x, y, w, h); };
@@ -324,13 +360,17 @@ function drawPhone(ctx, raw) {
   rect(0, 0, PHONE_W, PHONE_H, COLOR.bg);
 
   // Item box, y 0-64.
-  rect(0, 0, PHONE_W, 64, view.item ? COLOR.cyan : COLOR.grey);
+  const over = view.phase === 'over';
+  const bye = view.phase === 'bye';
+  rect(0, 0, PHONE_W, 64, over ? COLOR.salmon : view.item ? COLOR.cyan : COLOR.grey);
   rect(2, 2, 156, 60, COLOR.panel);
-  const lines = wrap(view.item || 'AGUARDANDO ARQUIVO', ITEM_COLS);
+  const lines = wrap(over ? 'GAME OVER' : bye ? 'OBRIGADO' : view.item || 'AGUARDANDO ARQUIVO', ITEM_COLS);
   const top = 2 + (60 - (16 * lines.length - 2)) / 2;
   lines.forEach((line, i) => centered(line, top + i * 16, 2, COLOR.white));
+  drawTimeBar(rect, view, nowMs);
 
   if (view.phase === 'voted') centered('VOTO ENVIADO', 69, 2, COLOR.cyan);
+  if (bye) centered('FECHE ESTA ABA', 72, 1, COLOR.white);
   if (view.level > 0) {
     const hp = Math.max(0, Math.min(Logic.MAX_HP, view.hp));
     centered(`NIVEL ${view.level}  VIDA ${hp}/${Logic.MAX_HP}`, 91, 1, COLOR.mute);
@@ -347,7 +387,8 @@ const pickScale = (w, h, dpr = 1) =>
 // Text for the canvas aria-label.
 const summarize = (raw) => {
   const v = cleanView(raw);
-  return `${v.solo ? 'Modo solo. ' : ''}${v.item ? `Arquivo ${v.item}` : 'Aguardando jogadores'}. Vida ${v.hp} de ${Logic.MAX_HP}. ` +
+  const what = v.phase === 'over' ? 'Fim de jogo' : v.item ? `Arquivo ${v.item}` : 'Aguardando jogadores';
+  return `${v.solo ? 'Modo solo. ' : ''}${what}. Vida ${v.hp} de ${Logic.MAX_HP}. ` +
     `Nível ${v.level}. Precisão ${v.acc == null ? 'sem dados' : pct(v.acc)}. ` +
     `${v.swept} arquivos varridos. ${v.online} jogadores online.`;
 };
@@ -356,7 +397,6 @@ const summarize = (raw) => {
 'use strict';
 // Transport, host and phone. No DOM: the boot block wires them to the screen.
 // Nothing from the network is trusted: every message goes through `decode`.
-const TICK_MS = 4000;          // the host moves to the next item every 4 s
 const ONLINE_MS = 25000;       // a player is online for 25 s after a hello or a vote
 const HELLO_MS = 10000;        // a phone says hello every 10 s
 const MAX_RAW = 512;           // a longer message is dropped
@@ -367,6 +407,11 @@ const DEFAULT_ROOM = 'main';
 const intervalSchedule = (fn, ms) => {
   const id = setInterval(fn, ms);
   return () => clearInterval(id);
+};
+// Fires once: each round of the host has its own length, so every tick schedules the next one.
+const timeoutSchedule = (fn, ms) => {
+  const id = setTimeout(fn, ms);
+  return () => clearTimeout(id);
 };
 
 // Room from the query string (?room=abc): 3 to 16 characters of a-z and 0-9.
@@ -382,11 +427,16 @@ const clamp = (x, lo, hi) => Math.min(hi, Math.max(lo, x));
 const safeName = (s) => s.slice(0, 24).replace(/[^A-Z0-9:.%/ -]/g, '-');
 
 // One cleaner per message name: a fresh object with every value in range, or null to drop it.
+const idOnly = (d) => (isId(d.id) ? { id: d.id } : null);
 const CLEANERS = {
-  hello: (d) => (isId(d.id) ? { id: d.id } : null),
+  hello: idOnly,
+  restart: idOnly,
   vote: (d) => (isInt(d.n) && isId(d.id) && Logic.CHOICES.includes(d.choice)
     ? { n: d.n, id: d.id, choice: d.choice } : null),
-  item: (d) => (isInt(d.n) && typeof d.name === 'string' && d.name ? { n: d.n, name: safeName(d.name) } : null),
+  // A missing or bad ms is the fixed 4 s of an old host.
+  item: (d) => (isInt(d.n) && typeof d.name === 'string' && d.name
+    ? { n: d.n, name: safeName(d.name), ms: isInt(d.ms) ? clamp(d.ms, Logic.ROUND_MIN_MS, Logic.ROUND_MAX_MS) : Logic.ROUND_MIN_MS }
+    : null),
   result: (d) => (isInt(d.n) && ['right', 'wrong', 'skip'].includes(d.outcome) && isInt(d.hp) && isInt(d.level)
     ? { n: d.n, outcome: d.outcome, hp: clamp(d.hp, 0, Logic.MAX_HP), level: clamp(d.level, 1, 9999) } : null),
 };
@@ -469,14 +519,20 @@ async function connect({ mqtt, cfg, room = DEFAULT_ROOM, timeoutMs = 5000, setTi
   return { transport: makeLocalTransport(room), solo: true };
 }
 
-// The host owns the game state. `schedule(fn, ms)` returns a cancel function. onView gets a board view
-// after every change: first the verdict of the old item (phase 'result'), then the new item.
-// The board is solo (simulated votes) when `solo` is set, or while the transport reports offline().
+// The host owns the game state. `schedule(fn, ms)` runs fn once after ms and returns a cancel function: every
+// tick schedules the next one, after the random round length of its item. onView gets a board view after every
+// change: first the verdict of the old item (phase 'result'), then the new item; the views carry the start and
+// the length of the round of their item. The board is solo (simulated votes) when `solo` is set, or while the
+// transport reports offline(). A wrong round at 1 hp ends the game: the host publishes that result (hp 0), shows the
+// 'over' view and arms no tick, until `restart()` or an `up/restart` message starts a new game.
 function startHost({
-  transport, rng = Math.random, now = Date.now, schedule = intervalSchedule, solo = false, onView = () => {},
+  transport, rng = Math.random, now = Date.now, schedule = timeoutSchedule, solo = false, onView = () => {},
 }) {
   let state = Logic.newState();
   let stopped = false;
+  let roundStart; // when the item on show began, and for how long (ms)
+  let roundMs;
+  let cancel; // of the timer that holds the next tick
   const seen = new Map(); // player id -> time of the last hello or vote
   const spark = [];
   let second = -1; // the whole second of the message budget, and the messages used in it
@@ -486,11 +542,11 @@ function startHost({
     for (const [id, at] of seen) if (t - at >= ONLINE_MS) seen.delete(id);
     return seen.size;
   };
-  const publishItem = () => transport.publish('down', 'item', { n: state.n, name: state.item.name });
+  const publishItem = () => transport.publish('down', 'item', { n: state.n, name: state.item.name, ms: roundMs });
   const isSolo = () => solo || transport.offline?.() === true;
   const view = (phase, item, outcome, t) => ({
     phase, outcome, item, solo: isSolo(), hp: state.hp, level: state.level, swept: state.swept,
-    online: online(t), acc: Logic.accuracy(state, t), spark: [...spark],
+    online: online(t), acc: Logic.accuracy(state, t), spark: [...spark], roundStart, roundMs,
   });
 
   // Solo: 3 to 6 simulated voters per item, each right 3 times out of 4.
@@ -501,6 +557,18 @@ function startHost({
       state = Logic.castVote(state, `BOT${i}`, choice);
       seen.set(`BOT${i}`, t);
     }
+  };
+
+  // The next item goes out and the next tick is armed first: a stop() from onView, or an exception below, then cannot
+  // leave a timer alive or the chain dead.
+  const nextRound = (t) => {
+    // Resolve leaves the item and its votes in the state: nextItem always clears them.
+    state = Logic.nextItem(state, rng);
+    roundStart = t;
+    roundMs = Logic.roundMs(rng);
+    cancel = schedule(tick, roundMs);
+    publishItem();
+    onView(view('vote', state.item.name, undefined, t));
   };
 
   const tick = () => {
@@ -516,27 +584,35 @@ function startHost({
       if (spark.length > SPARK_LEN) spark.shift();
       transport.publish('down', 'result', { n: state.n, outcome: resolved.outcome, hp: state.hp, level: state.level });
       onView(view('result', name, resolved.outcome, t));
+      if (stopped) return; // a stop() from onView
+      if (state.over) { onView(view('over', null, undefined, t)); return; }
     }
-    // Resolve leaves the item and its votes in the state: nextItem always clears them.
-    state = Logic.nextItem(state, rng);
-    publishItem();
-    onView(view('vote', state.item.name, undefined, t));
+    nextRound(t);
+  };
+
+  // Only a game that is over restarts, from a phone or from the board.
+  const restart = () => {
+    if (stopped || !state.over) return;
+    state = Logic.restart(state);
+    spark.length = 0;
+    nextRound(now());
   };
 
   transport.subscribe('up', (name, data) => {
-    if (stopped || (name !== 'hello' && name !== 'vote')) return;
+    if (stopped || (name !== 'hello' && name !== 'vote' && name !== 'restart')) return;
     const t = now();
     const sec = Math.floor(t / 1000);
     if (sec !== second) { second = sec; used = 0; }
     if (++used > MAX_MSGS_PER_SEC) return;
     seen.set(data.id, t);
+    if (name === 'restart') restart();
     // A late or reloaded phone gets the item with the next tick: a copy per new id would flood `down`.
     if (name === 'vote' && state.item && data.n === state.n) state = Logic.castVote(state, data.id, data.choice);
   });
 
   onView(view('wait', null, undefined, now()));
-  const cancel = schedule(tick, TICK_MS);
-  return { stop() { stopped = true; cancel(); } };
+  cancel = schedule(tick, Logic.ROUND_MIN_MS);
+  return { restart, stop() { stopped = true; cancel(); } };
 }
 
 // A phone: says hello at once and every 10 s, votes for the item it last received.
@@ -554,6 +630,7 @@ function startPlayer({ transport, id, onItem = () => {}, onResult = () => {}, sc
   const cancel = schedule(hello, HELLO_MS);
   return {
     vote(choice) { if (!stopped && n !== null) transport.publish('up', 'vote', { n, id, choice }); },
+    restart() { if (!stopped) transport.publish('up', 'restart', { id }); },
     stop() { stopped = true; cancel(); },
   };
 }
@@ -564,6 +641,10 @@ function startPlayer({ transport, id, onItem = () => {}, onResult = () => {}, sc
 const MQTT_CFG = { url: 'wss://n29a6813.aka.us-east-1.emqxsl.com:8084/mqtt', username: 'faxina', password: '3sXHpqLmv5nCWMacxJ8ZT6XR' };
 const RESULT_HOLD_MS = 1200; // the board shows the verdict this long before the next item
 const LOAD_WAIT_MS = 4000;   // the network waits this long for mqtt.js, then runs solo without it
+const FRAME_MS = 50;         // the time bar is redrawn this often while a round runs
+const EXIT_WAIT_MS = 300;    // after EXIT the tab has this long to close before the phone says goodbye
+const OVER_LOCK_MS = 2500;   // RESTART and EXIT stay disabled this long after the game ends (more than RESULT_HOLD_MS)
+const RESTART_RETRY_MS = 3000; // a RESTART whose message was lost comes back after this long
 
 // One fixed sample board for #host?demo: no network, no timers.
 const DEMO_VIEW = {
@@ -575,8 +656,10 @@ const boardEl = document.getElementById('board');
 const phoneEl = document.getElementById('phone');
 const screenEl = document.getElementById('screen');
 const sayEl = document.getElementById('say');
-const choiceEls = [...phoneEl.querySelectorAll('button')];
-const CHOICE_LABELS = { sweep: 'VARRER', keep: 'GUARDAR', wait: 'ESPERAR' };
+const choiceEls = [...phoneEl.querySelectorAll('button[data-choice]')];
+const actionEls = [...phoneEl.querySelectorAll('button[data-action]')]; // RESTART and EXIT: only after the game is over
+const restartEl = phoneEl.querySelector('button[data-action="restart"]');
+const LABELS = { sweep: 'VARRER', keep: 'GUARDAR', wait: 'ESPERAR', restart: 'RESTART', exit: 'EXIT' };
 
 // The page paints at once; the network starts when mqtt.js has loaded or failed.
 const loaded = new Promise((resolve) => {
@@ -598,17 +681,16 @@ const fit = () => {
 };
 
 // Phone buttons: the label is drawn with the bitmap font; a disabled button has a grey fill and light ink.
-const paintLabels = (enabled) => choiceEls.forEach((button) => {
+const setEnabled = (buttons, enabled) => buttons.forEach((button) => {
+  button.disabled = !enabled;
   const canvas = button.firstElementChild;
   const ctx = canvas.getContext('2d');
-  const label = CHOICE_LABELS[button.dataset.choice];
+  const label = LABELS[button.dataset.choice ?? button.dataset.action];
   ctx.clearRect(0, 0, canvas.width, canvas.height);
   drawText(ctx, label, (canvas.width - textWidth(label, 3)) / 2, 2, 3, enabled ? COLOR.bg : COLOR.mute);
 });
-const setEnabled = (enabled) => {
-  choiceEls.forEach((button) => { button.disabled = !enabled; });
-  paintLabels(enabled);
-};
+// Only these buttons are on screen. `hidden` is display: none, so a button that is out cannot be focused or clicked.
+const showOnly = (shown) => [...choiceEls, ...actionEls].forEach((button) => { button.hidden = !shown.includes(button); });
 const markChoice = (choice) => choiceEls.forEach((button) => {
   button.setAttribute('aria-pressed', String(button.dataset.choice === choice));
 });
@@ -629,14 +711,18 @@ function playerId() {
 let routeGen = 0;           // a connection that finishes after the hash changed closes itself
 let stopRoute = () => {};   // ends the running route
 let sendVote = null;        // set while a phone is connected
+let sendAction = null;      // the same, for RESTART and EXIT
 
 choiceEls.forEach((button) => button.addEventListener('click', () => sendVote?.(button.dataset.choice)));
+actionEls.forEach((button) => button.addEventListener('click', () => sendAction?.(button.dataset.action)));
 
 function runHost(gen) {
   const ctx = boardEl.getContext('2d');
   let hold = null;     // timer: the verdict stays on screen, the next view waits in `pending`
   let pending = null;
+  let shown = null;    // the view on the canvas
   const draw = (view) => {
+    shown = view;
     boardEl.setAttribute('aria-label', summarize(view));
     drawBoard(ctx, view);
   };
@@ -655,18 +741,40 @@ function runHost(gen) {
   connectNow().then(({ transport, solo }) => {
     if (gen !== routeGen) { transport.close(); return; }
     const host = startHost({ transport, solo, onView: show });
-    stopRoute = () => { host.stop(); transport.close(); clearTimeout(hold); };
+    // Only the canvas: the aria-label would be read out again at every frame.
+    const frames = setInterval(() => { if (shown?.phase === 'vote') drawBoard(ctx, shown); }, FRAME_MS);
+    // The speaker restarts a finished game with R or a click on the board; in any other phase both do nothing.
+    const restart = () => { if (shown?.phase === 'over') host.restart(); };
+    const onKey = (e) => { if ((e.key === 'r' || e.key === 'R') && !e.ctrlKey && !e.metaKey && !e.altKey) restart(); }; // Ctrl+R reloads the page
+    addEventListener('keydown', onKey);
+    boardEl.addEventListener('click', restart);
+    stopRoute = () => {
+      host.stop(); transport.close(); clearTimeout(hold); clearInterval(frames);
+      removeEventListener('keydown', onKey);
+      boardEl.removeEventListener('click', restart);
+    };
   });
 }
 
 function runPlay(gen) {
   let view = { phase: 'wait', item: null, hp: 0, level: 0 };
+  let unlock = null; // timer that turns RESTART and EXIT on again
   const paint = () => {
     drawPhone(screenEl.getContext('2d'), view);
-    sayEl.textContent = (view.solo ? `${Logic.NO_LINK}. ` : '') + (view.item
-      ? `Arquivo ${view.item}.${view.phase === 'voted' ? ' Voto enviado.' : ''}` : 'Aguardando arquivo.');
+    sayEl.textContent = (view.solo ? `${Logic.NO_LINK}. ` : '') + (view.phase === 'over' ? 'Fim de jogo.'
+      : view.phase === 'bye' ? 'Obrigado. Feche esta aba.' : view.item
+        ? `Arquivo ${view.item}.${view.phase === 'voted' ? ' Voto enviado.' : ''}` : 'Aguardando arquivo.');
   };
-  setEnabled(false);
+  const unlockIn = (ms) => {
+    clearTimeout(unlock);
+    unlock = setTimeout(() => {
+      if (gen !== routeGen || view.phase !== 'over') return;
+      setEnabled(actionEls, true);
+      restartEl.focus();
+    }, ms);
+  };
+  showOnly(choiceEls);
+  setEnabled(choiceEls, false);
   markChoice(null);
   paint();
   connectNow().then(({ transport, solo }) => {
@@ -675,25 +783,69 @@ function runPlay(gen) {
     paint();
     const player = startPlayer({
       transport, id: playerId(),
-      onItem: ({ name }) => {
-        view = { ...view, phase: 'vote', item: name };
+      onItem: ({ name, ms }) => {
+        // The first item after a game over is a new game: full life, level 1 (the wire carries hp and level in results only).
+        const fresh = view.phase === 'over' ? { hp: Logic.MAX_HP, level: 1 } : {};
+        view = { ...view, ...fresh, phase: 'vote', item: name, roundStart: Date.now(), roundMs: ms };
+        clearTimeout(unlock);
+        showOnly(choiceEls);
         markChoice(null);
-        setEnabled(true);
+        setEnabled(choiceEls, true);
         paint();
       },
       onResult: ({ hp, level }) => {
-        view = { ...view, hp, level };
+        // hp 0 is the end of the game: RESTART and EXIT take the place of the three choices at once, but disabled for
+        // OVER_LOCK_MS. A tap or an Enter key aimed at a choice would hit them, and RESTART gives the whole room a new game.
+        const ended = hp === 0 && view.phase !== 'over';
+        view = { ...view, hp, level, phase: ended ? 'over' : view.phase };
+        if (ended) {
+          setEnabled(choiceEls, false);
+          setEnabled(actionEls, false);
+          showOnly(actionEls);
+          unlockIn(OVER_LOCK_MS);
+        }
         paint();
       },
     });
     // The buttons stay enabled after a vote: the last vote of an item wins on the host.
     sendVote = (choice) => {
+      if (view.phase === 'over') return; // only RESTART and EXIT are live after the game is over
       player.vote(choice);
       view = { ...view, phase: 'voted' };
       markChoice(choice);
       paint();
     };
-    stopRoute = () => { sendVote = null; player.stop(); transport.close(); };
+    // RESTART waits, disabled, for the first item of the new game. EXIT leaves: the player stops and the transport
+    // closes (the broker session ends), then window.close(). A browser closes only a window that a script opened, and the
+    // QR code opens this tab, so the call is usually ignored: then the phone says goodbye and keeps no button.
+    sendAction = (action) => {
+      if (view.phase !== 'over') return;
+      if (action === 'restart') {
+        player.restart();
+        setEnabled([restartEl], false);
+        unlockIn(RESTART_RETRY_MS); // the message can be lost (QoS 0): without a new item RESTART comes back
+        return;
+      }
+      stopRoute();
+      stopRoute = () => {};
+      showOnly([]); // no button to tap while the tab may or may not close
+      window.close();
+      setTimeout(() => {
+        if (gen !== routeGen) return;
+        view = { phase: 'bye', item: null, hp: 0, level: 0 };
+        paint();
+      }, EXIT_WAIT_MS);
+    };
+    // Only the canvas: #say would be read out again at every frame. The loop pauses after the frame that draws the bar
+    // empty, until the next item.
+    const frames = setInterval(() => {
+      if ((view.phase === 'vote' || view.phase === 'voted') && Date.now() < view.roundStart + view.roundMs + FRAME_MS) {
+        drawPhone(screenEl.getContext('2d'), view);
+      }
+    }, FRAME_MS);
+    stopRoute = () => {
+      sendVote = null; sendAction = null; player.stop(); transport.close(); clearInterval(frames); clearTimeout(unlock);
+    };
   });
 }
 
@@ -702,6 +854,7 @@ function route() {
   stopRoute();
   stopRoute = () => {};
   sendVote = null;
+  sendAction = null;
   const gen = ++routeGen;
   const asHost = /^#host(\?|$)/.test(location.hash);
   boardEl.hidden = !asHost;
