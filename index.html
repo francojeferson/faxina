@@ -79,7 +79,7 @@ const Logic = (() => {
   // Every text the arcade draws with the bitmap font; a test checks each character against FONT.
   const UI_STRINGS = ['VARRER', 'GUARDAR', 'ESPERAR', 'NIVEL', 'PRECISAO', 'ONLINE', 'VIDA',
     'ARQUIVOS', 'AGUARDANDO JOGADORES', 'MODO SOLO', 'VOTO ENVIADO', 'AGUARDANDO ARQUIVO', NO_LINK,
-    'GAME OVER', 'RESTART', 'EXIT', 'OBRIGADO', 'FECHE ESTA ABA'];
+    'GAME OVER', 'RESTART', 'EXIT', 'OBRIGADO', 'FECHE ESTA ABA', 'ACERTOU', 'ERROU'];
   const AGENT = ITEMS.find((i) => i.kind === 'agent');
   const POOL = ITEMS.filter((i) => i.kind !== 'agent');
 
@@ -246,6 +246,7 @@ function cleanView(raw) {
     swept: whole(v.swept),
     online: whole(v.online),
     solo: v.solo === true,
+    verdict: v.verdict === 'right' || v.verdict === 'wrong' ? v.verdict : null, // the phone's own vote, judged at once
     acc: Number.isFinite(v.acc) ? v.acc : null,
     roundStart: Number.isFinite(v.roundStart) ? v.roundStart : null,
     roundMs: Number.isFinite(v.roundMs) ? v.roundMs : null,
@@ -347,7 +348,7 @@ function drawBoard(ctx, raw, nowMs = Date.now()) {
 }
 
 // Phone screen on a 160x100 canvas: the item, the vote status and the group level and life.
-// view = { phase: 'wait'|'vote'|'voted'|'over'|'bye', item: string|null, hp, level, solo?: boolean, roundStart?: ms, roundMs?: ms };
+// view = { phase: 'wait'|'vote'|'voted'|'over'|'bye', item: string|null, hp, level, solo?: boolean, verdict?: 'right'|'wrong', roundStart?: ms, roundMs?: ms };
 // level 0 means no result yet. nowMs times the time bar. 'over' shows GAME OVER and 'bye' is the last screen after EXIT.
 const PHONE_W = 160;
 const PHONE_H = 100;
@@ -369,7 +370,10 @@ function drawPhone(ctx, raw, nowMs = Date.now()) {
   lines.forEach((line, i) => centered(line, top + i * 16, 2, COLOR.white));
   drawTimeBar(rect, view, nowMs);
 
-  if (view.phase === 'voted') centered('VOTO ENVIADO', 69, 2, COLOR.cyan);
+  if (view.phase === 'voted') {
+    if (view.verdict === 'wrong') centered('ERROU', 69, 2, COLOR.salmon);
+    else centered(view.verdict === 'right' ? 'ACERTOU' : 'VOTO ENVIADO', 69, 2, COLOR.cyan); // no verdict: the phone could not tell
+  }
   if (bye) centered('FECHE ESTA ABA', 72, 1, COLOR.white);
   if (view.level > 0) {
     const hp = Math.max(0, Math.min(Logic.MAX_HP, view.hp));
@@ -643,6 +647,7 @@ const RESULT_HOLD_MS = 1200; // the board shows the verdict this long before the
 const LOAD_WAIT_MS = 4000;   // the network waits this long for mqtt.js, then runs solo without it
 const FRAME_MS = 50;         // the time bar is redrawn this often while a round runs
 const EXIT_WAIT_MS = 300;    // after EXIT the tab has this long to close before the phone says goodbye
+const BYE_MS = 30000;        // a page opened this soon after EXIT (a scanner that sees the QR again) says goodbye and does not join
 const OVER_LOCK_MS = 2500;   // RESTART and EXIT stay disabled this long after the game ends (more than RESULT_HOLD_MS)
 const RESTART_RETRY_MS = 3000; // a RESTART whose message was lost comes back after this long
 
@@ -660,6 +665,7 @@ const choiceEls = [...phoneEl.querySelectorAll('button[data-choice]')];
 const actionEls = [...phoneEl.querySelectorAll('button[data-action]')]; // RESTART and EXIT: only after the game is over
 const restartEl = phoneEl.querySelector('button[data-action="restart"]');
 const LABELS = { sweep: 'VARRER', keep: 'GUARDAR', wait: 'ESPERAR', restart: 'RESTART', exit: 'EXIT' };
+const SAID = { right: ' Acertou.', wrong: ' Errou.' }; // what #say adds after a vote
 
 // The page paints at once; the network starts when mqtt.js has loaded or failed.
 const loaded = new Promise((resolve) => {
@@ -707,6 +713,13 @@ function playerId() {
     return Logic.randomId(Math.random);
   }
 }
+
+// EXIT leaves a time stamp in localStorage, which the tabs of one browser share. Blocked storage: no stamp, the page just joins.
+const BYE_KEY = 'faxina-bye';
+const markLeft = () => { try { localStorage.setItem(BYE_KEY, String(Date.now())); } catch { /* blocked */ } };
+const leftRecently = () => {
+  try { const age = Date.now() - Number(localStorage.getItem(BYE_KEY)); return age >= 0 && age < BYE_MS; } catch { return false; } // age < 0: the clock went back
+};
 
 let routeGen = 0;           // a connection that finishes after the hash changed closes itself
 let stopRoute = () => {};   // ends the running route
@@ -763,7 +776,7 @@ function runPlay(gen) {
     drawPhone(screenEl.getContext('2d'), view);
     sayEl.textContent = (view.solo ? `${Logic.NO_LINK}. ` : '') + (view.phase === 'over' ? 'Fim de jogo.'
       : view.phase === 'bye' ? 'Obrigado. Feche esta aba.' : view.item
-        ? `Arquivo ${view.item}.${view.phase === 'voted' ? ' Voto enviado.' : ''}` : 'Aguardando arquivo.');
+        ? `Arquivo ${view.item}.${view.phase === 'voted' ? SAID[view.verdict] ?? ' Voto enviado.' : ''}` : 'Aguardando arquivo.');
   };
   const unlockIn = (ms) => {
     clearTimeout(unlock);
@@ -777,6 +790,12 @@ function runPlay(gen) {
   setEnabled(choiceEls, false);
   markChoice(null);
   paint();
+  if (leftRecently()) { // this browser pressed EXIT a moment ago and the page opened again: the goodbye, no connection
+    view = { phase: 'bye', item: null, hp: 0, level: 0 };
+    showOnly([]);
+    paint();
+    return;
+  }
   connectNow().then(({ transport, solo }) => {
     if (gen !== routeGen) { transport.close(); return; }
     view = { ...view, solo }; // solo: no broker, so no host can answer; the player stays on the local transport (two tabs still work)
@@ -786,7 +805,7 @@ function runPlay(gen) {
       onItem: ({ name, ms }) => {
         // The first item after a game over is a new game: full life, level 1 (the wire carries hp and level in results only).
         const fresh = view.phase === 'over' ? { hp: Logic.MAX_HP, level: 1 } : {};
-        view = { ...view, ...fresh, phase: 'vote', item: name, roundStart: Date.now(), roundMs: ms };
+        view = { ...view, ...fresh, phase: 'vote', item: name, verdict: null, roundStart: Date.now(), roundMs: ms };
         clearTimeout(unlock);
         showOnly(choiceEls);
         markChoice(null);
@@ -807,17 +826,22 @@ function runPlay(gen) {
         paint();
       },
     });
-    // The buttons stay enabled after a vote: the last vote of an item wins on the host.
+    // The first vote of a file is final: the phone judges it at once (ACERTOU or ERROU), so a second try would be a hint.
+    // A file this phone does not know has no verdict (VOTO ENVIADO).
     sendVote = (choice) => {
-      if (view.phase === 'over') return; // only RESTART and EXIT are live after the game is over
+      if (view.phase !== 'vote') return; // no file yet, already voted, or over: only RESTART and EXIT are live then
+      const kind = Logic.ITEMS.find((i) => i.name === view.item)?.kind;
+      const verdict = kind ? (Logic.ANSWER[kind] === choice ? 'right' : 'wrong') : null;
       player.vote(choice);
-      view = { ...view, phase: 'voted' };
+      view = { ...view, phase: 'voted', verdict };
+      setEnabled(choiceEls, false);
       markChoice(choice);
       paint();
     };
     // RESTART waits, disabled, for the first item of the new game. EXIT leaves: the player stops and the transport
-    // closes (the broker session ends), then window.close(). A browser closes only a window that a script opened, and the
-    // QR code opens this tab, so the call is usually ignored: then the phone says goodbye and keeps no button.
+    // closes (the broker session ends), then window.close(). Chrome closes a tab that has a single history entry (a tab
+    // opened by a QR code has one), other browsers ignore the call: then the phone says goodbye and keeps no button.
+    // The stamp makes a page that opens again within BYE_MS say goodbye too, instead of joining as a new player.
     sendAction = (action) => {
       if (view.phase !== 'over') return;
       if (action === 'restart') {
@@ -826,6 +850,7 @@ function runPlay(gen) {
         unlockIn(RESTART_RETRY_MS); // the message can be lost (QoS 0): without a new item RESTART comes back
         return;
       }
+      markLeft();
       stopRoute();
       stopRoute = () => {};
       showOnly([]); // no button to tap while the tab may or may not close
