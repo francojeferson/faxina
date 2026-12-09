@@ -62,16 +62,31 @@ const Logic = (() => {
     'AEB5BD DDE0E5 F4F6F9 F9BD9F F7DACC 74EDE9 BAF2F2 FFFFFF').split(' ');
 
   // Fake names, limited to the 5x7 bitmap font charset: A-Z 0-9 . - and space.
+  // Every name is unique (a phone judges its vote by the name) and wraps into at most two lines of 12 columns.
   const ITEMS = [
     { name: 'SESSAO-01.JSONL', kind: 'junk' },
+    { name: 'SESSAO-02.JSONL', kind: 'junk' },
+    { name: 'SUBAGENT-A3.JSONL', kind: 'junk' },
+    { name: 'TOOL-RESULT.TMP', kind: 'junk' },
+    { name: 'HISTORY.JSONL', kind: 'junk' },
+    { name: 'PASTE-CACHE.TXT', kind: 'junk' },
+    { name: 'SHELL-SNAPSHOT.SH', kind: 'junk' },
+    { name: 'TELEMETRY.LOG', kind: 'junk' },
+    { name: 'NPM-DEBUG.LOG', kind: 'junk' },
     { name: 'CACHE.BIN', kind: 'junk' },
     { name: 'TMP-4F2A.TMP', kind: 'junk' },
     { name: 'MEMORIA-VELHA.MD', kind: 'junk' },
     { name: 'DEBUG.LOG', kind: 'junk' },
     { name: 'AUTH.JSON', kind: 'protected' },
+    { name: 'CREDENTIALS.JSON', kind: 'protected' },
     { name: 'SETTINGS.JSON', kind: 'protected' },
+    { name: 'CONFIG.TOML', kind: 'protected' },
+    { name: 'OPENCODE.JSON', kind: 'protected' },
+    { name: 'HOOKS.JSON', kind: 'protected' },
     { name: 'CLAUDE.MD', kind: 'protected' },
+    { name: 'AGENTS.MD', kind: 'protected' },
     { name: 'SKILLS', kind: 'protected' },
+    { name: 'PLUGINS', kind: 'protected' },
     { name: 'AGENTE RODANDO', kind: 'agent' },
   ];
   // What a phone shows when it has no broker connection (solo): drawn on its screen and put in #say.
@@ -95,7 +110,8 @@ const Logic = (() => {
   // rng() returns a value in [0, 1).
   const nextItem = (s, rng) => {
     const n = s.n + 1;
-    const item = n % AGENT_EVERY === 0 ? AGENT : POOL[Math.floor(rng() * POOL.length)];
+    const others = POOL.filter((i) => i.name !== s.item?.name); // the same file twice in a row looks like a glitch
+    const item = n % AGENT_EVERY === 0 ? AGENT : others[Math.floor(rng() * others.length)];
     return { ...s, n, item, votes: {} };
   };
 
